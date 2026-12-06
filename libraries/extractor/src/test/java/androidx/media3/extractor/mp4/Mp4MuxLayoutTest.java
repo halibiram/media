@@ -342,7 +342,7 @@ public final class Mp4MuxLayoutTest {
   }
 
   @Test
-  public void scatteredEmptyTx3g_doesNotPrefetchOrReloadAndKeepsRealCues() throws Exception {
+  public void scatteredEmptyTx3g_isOutputWithoutPrefetchOrReload() throws Exception {
     Mux mux = new Mux().moovAtEnd().mdat64().freeBeforeMdat(300 * 1024).emptyMdatBeforeMoov();
     Track video = mux.addVideo();
     Track audio = mux.addAudio();
@@ -368,7 +368,12 @@ public final class Mp4MuxLayoutTest {
     assertThat(play.playbackReloads).isEqualTo(0);
     assertThat(play.videoSamples).isEqualTo(4);
     assertThat(play.audioSamples).isEqualTo(4);
-    assertThat(play.textSamples).isEqualTo(4);
+    assertThat(play.textSamples).isEqualTo(44);
+    FakeTrackOutput textOutput = trackWithMime(play.output, MimeTypes.APPLICATION_TX3G);
+    for (int i = 0; i < 44; i++) {
+      assertThat(textOutput.getSampleTimeUs(i)).isEqualTo(i * 1_000_000L);
+    }
+    assertThat(textOutput.getSampleData(43)).isEqualTo(emptyTx3g());
   }
 
   @Test
@@ -445,6 +450,16 @@ public final class Mp4MuxLayoutTest {
     play.audioSamples = samplesWithMime(output, MimeTypes.AUDIO_E_AC3);
     play.textSamples = samplesWithMime(output, MimeTypes.APPLICATION_TX3G);
     return play;
+  }
+
+  private static FakeTrackOutput trackWithMime(FakeExtractorOutput output, String mime) {
+    for (int i = 0; i < output.trackOutputs.size(); i++) {
+      FakeTrackOutput track = output.trackOutputs.valueAt(i);
+      if (track.lastFormat != null && mime.equals(track.lastFormat.sampleMimeType)) {
+        return track;
+      }
+    }
+    throw new AssertionError("No track with " + mime);
   }
 
   private static int samplesWithMime(FakeExtractorOutput output, String mime) {
