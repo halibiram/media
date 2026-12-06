@@ -1100,7 +1100,8 @@ public final class Mp4Extractor implements Extractor, SeekMap {
    * samples that are actually due. A text sample that is already within {@link
    * #RELOAD_MINIMUM_SEEK_DISTANCE} stays selected until that run ends, and a long seek to a text
    * sample starts at the earliest text sample within {@link #TEXT_SAMPLE_RUN_BYTES} before it. An
-   * empty tx3g sample that would require a reload is skipped: it has no cue text.
+   * empty tx3g sample that would require a reload is output without reading it: it has no cue text,
+   * but it ends the previous cue.
    */
   private int getTrackIndexOfNextReadSample(long inputPosition) {
     long preferredSkipAmount = Long.MAX_VALUE;
@@ -1112,7 +1113,7 @@ public final class Mp4Extractor implements Extractor, SeekMap {
     int minAccumulatedBytesTrackIndex = C.INDEX_UNSET;
     for (int trackIndex = 0; trackIndex < tracks.length; trackIndex++) {
       Mp4Track track = tracks[trackIndex];
-      int sampleIndex = skipEmptyOutOfBandTx3gSamples(track, trackIndex, inputPosition);
+      int sampleIndex = outputEmptyOutOfBandTx3gSamples(track, trackIndex, inputPosition);
       if (sampleIndex == track.sampleTable.sampleCount) {
         continue;
       }
@@ -1165,10 +1166,11 @@ public final class Mp4Extractor implements Extractor, SeekMap {
   }
 
   /**
-   * Advances past empty tx3g samples that sit far from {@code inputPosition}. A sample the cursor
-   * can already read, or one served from the prefetch cache, stays selected.
+   * Outputs empty tx3g samples that sit far from {@code inputPosition} without reading them, and
+   * advances past them. A sample the cursor can already read, or one served from the prefetch
+   * cache, stays selected.
    */
-  private int skipEmptyOutOfBandTx3gSamples(Mp4Track track, int trackIndex, long inputPosition) {
+  private int outputEmptyOutOfBandTx3gSamples(Mp4Track track, int trackIndex, long inputPosition) {
     int sampleIndex = track.sampleIndex;
     if (!MimeTypes.APPLICATION_TX3G.equals(track.track.format.sampleMimeType)) {
       return sampleIndex;
@@ -1181,6 +1183,16 @@ public final class Mp4Extractor implements Extractor, SeekMap {
       if (skipAmount >= 0 && skipAmount < RELOAD_MINIMUM_SEEK_DISTANCE) {
         break;
       }
+      int sampleSize = sampleTable.sizes[sampleIndex];
+      if (sampleSize > 0) {
+        track.trackOutput.sampleData(new ParsableByteArray(sampleSize), sampleSize);
+      }
+      track.trackOutput.sampleMetadata(
+          sampleTable.timestampsUs[sampleIndex],
+          sampleTable.flags[sampleIndex],
+          sampleSize,
+          /* offset= */ 0,
+          /* cryptoData= */ null);
       sampleIndex++;
     }
     track.sampleIndex = sampleIndex;
