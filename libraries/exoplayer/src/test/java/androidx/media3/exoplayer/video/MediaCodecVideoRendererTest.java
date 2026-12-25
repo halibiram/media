@@ -101,6 +101,7 @@ import androidx.test.core.app.ApplicationProvider;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import com.google.common.collect.ImmutableList;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -3272,6 +3273,40 @@ public class MediaCodecVideoRendererTest {
     assertThat(RendererCapabilities.getFormatSupport(capabilitiesDvavSeFallbackToH264))
         .isEqualTo(C.FORMAT_HANDLED);
     assertThat(RendererCapabilities.getFormatSupport(capabilitiesNoFallbackPossible))
+        .isEqualTo(C.FORMAT_UNSUPPORTED_SUBTYPE);
+  }
+
+  @Test
+  public void profile5UsingProfile8Decoder_neverQueriesHevcFallback() throws Exception {
+    Format input =
+        new Format.Builder()
+            .setSampleMimeType(MimeTypes.VIDEO_DOLBY_VISION)
+            .setCodecs("dvhe.05.03")
+            .build();
+    MediaCodecVideoRenderer renderer =
+        new MediaCodecVideoRenderer.Builder(ApplicationProvider.getApplicationContext())
+            .setMediaCodecSelector(
+                (mimeType, secure, tunneling) -> {
+                  assertThat(mimeType).isEqualTo(MimeTypes.VIDEO_DOLBY_VISION);
+                  return ImmutableList.of();
+                })
+            .setVideoSampleProcessorFactory(
+                () ->
+                    new VideoSampleProcessor() {
+                      @Override
+                      public Format getDecoderFormat(Format source) {
+                        return source.buildUpon().setCodecs("dvhe.08.03").build();
+                      }
+
+                      @Override
+                      public int process(Format source, ByteBuffer data) {
+                        return data.limit();
+                      }
+                    })
+            .build();
+    renderer.init(/* index= */ 0, PlayerId.UNSET, Clock.DEFAULT);
+
+    assertThat(RendererCapabilities.getFormatSupport(renderer.supportsFormat(input)))
         .isEqualTo(C.FORMAT_UNSUPPORTED_SUBTYPE);
   }
 

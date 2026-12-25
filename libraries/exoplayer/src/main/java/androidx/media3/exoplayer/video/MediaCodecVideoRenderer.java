@@ -679,13 +679,14 @@ public class MediaCodecVideoRenderer extends MediaCodecRenderer
   public static @Capabilities int supportsFormat(
       Context context, MediaCodecSelector mediaCodecSelector, Format format)
       throws DecoderQueryException {
-    return supportsFormatInternal(context, mediaCodecSelector, format);
+    return supportsFormatInternal(context, mediaCodecSelector, format, format);
   }
 
   @Override
   protected @Capabilities int supportsFormat(MediaCodecSelector mediaCodecSelector, Format format)
       throws DecoderQueryException {
-    return supportsFormatInternal(getDisplayContext(), mediaCodecSelector, getDecoderFormat(format));
+    return supportsFormatInternal(
+        getDisplayContext(), mediaCodecSelector, format, getDecoderFormat(format));
   }
 
   private Context getDisplayContext() {
@@ -708,8 +709,24 @@ public class MediaCodecVideoRenderer extends MediaCodecRenderer
     return format;
   }
 
+  // A Profile 5 source retains its IPT base layer when a processor requests a Profile 8
+  // decoder. Use the original profile for the list of legal MIME types, but check the
+  // requested profile against each decoder. A plain HEVC decoder would render false colors.
+  private static Format getDecoderQueryFormat(@Nullable Format source, Format decoderFormat) {
+    if (source != null
+        && source != decoderFormat
+        && MimeTypes.VIDEO_DOLBY_VISION.equals(source.sampleMimeType)
+        && MimeTypes.VIDEO_DOLBY_VISION.equals(decoderFormat.sampleMimeType)) {
+      @Nullable Pair<Integer, Integer> profile = MediaCodecUtil.getCodecProfileAndLevel(source);
+      if (profile != null && profile.first == CodecProfileLevel.DolbyVisionProfileDvheStn) {
+        return source;
+      }
+    }
+    return decoderFormat;
+  }
+
   private static @Capabilities int supportsFormatInternal(
-      Context context, MediaCodecSelector mediaCodecSelector, Format format)
+      Context context, MediaCodecSelector mediaCodecSelector, Format source, Format format)
       throws DecoderQueryException {
     String mimeType = format.sampleMimeType;
     if (!MimeTypes.isVideo(mimeType)) {
@@ -718,11 +735,12 @@ public class MediaCodecVideoRenderer extends MediaCodecRenderer
     @Nullable DrmInitData drmInitData = format.drmInitData;
     // Assume encrypted content requires secure decoders.
     boolean requiresSecureDecryption = drmInitData != null;
+    Format queryFormat = getDecoderQueryFormat(source, format);
     List<MediaCodecInfo> decoderInfos =
         getDecoderInfos(
             context,
             mediaCodecSelector,
-            format,
+            queryFormat,
             requiresSecureDecryption,
             /* requiresTunnelingDecoder= */ false);
     if (requiresSecureDecryption && decoderInfos.isEmpty()) {
@@ -731,7 +749,7 @@ public class MediaCodecVideoRenderer extends MediaCodecRenderer
           getDecoderInfos(
               context,
               mediaCodecSelector,
-              format,
+              queryFormat,
               /* requiresSecureDecoder= */ false,
               /* requiresTunnelingDecoder= */ false);
     }
@@ -785,7 +803,7 @@ public class MediaCodecVideoRenderer extends MediaCodecRenderer
           getDecoderInfos(
               context,
               mediaCodecSelector,
-              format,
+              queryFormat,
               requiresSecureDecryption,
               /* requiresTunnelingDecoder= */ true);
       if (!tunnelingDecoderInfos.isEmpty()) {
@@ -813,7 +831,11 @@ public class MediaCodecVideoRenderer extends MediaCodecRenderer
       throws DecoderQueryException {
     return MediaCodecUtil.getDecoderInfosSortedByFormatSupport(
         getDecoderInfos(
-            getDisplayContext(), mediaCodecSelector, format, requiresSecureDecoder, tunneling),
+            getDisplayContext(),
+            mediaCodecSelector,
+            getDecoderQueryFormat(sampleSourceFormat, format),
+            requiresSecureDecoder,
+            tunneling),
         format);
   }
 
