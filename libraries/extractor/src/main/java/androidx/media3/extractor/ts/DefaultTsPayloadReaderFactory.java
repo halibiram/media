@@ -25,6 +25,7 @@ import androidx.media3.common.MimeTypes;
 import androidx.media3.common.util.CodecSpecificDataUtil;
 import androidx.media3.common.util.ParsableByteArray;
 import androidx.media3.common.util.UnstableApi;
+import androidx.media3.container.DolbyVisionConfig;
 import androidx.media3.extractor.ts.TsPayloadReader.EsInfo;
 import com.google.common.collect.ImmutableList;
 import java.lang.annotation.Documented;
@@ -108,6 +109,7 @@ public final class DefaultTsPayloadReaderFactory implements TsPayloadReader.Fact
    */
   public static final int FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS = 1 << 6;
 
+  private static final int DESCRIPTOR_TAG_DOLBY_VISION = 0xB0;
   private static final int DESCRIPTOR_TAG_CAPTION_SERVICE = 0x86;
 
   private final @Flags int flags;
@@ -212,7 +214,11 @@ public final class DefaultTsPayloadReaderFactory implements TsPayloadReader.Fact
                     isSet(FLAG_DETECT_ACCESS_UNITS),
                     MimeTypes.VIDEO_MP2T));
       case TsExtractor.TS_STREAM_TYPE_H265:
-        return new PesReader(new H265Reader(buildSeiReader(esInfo), MimeTypes.VIDEO_MP2T));
+        return new PesReader(
+            new H265Reader(
+                buildSeiReader(esInfo),
+                MimeTypes.VIDEO_MP2T,
+                parseDolbyVisionDescriptor(esInfo.descriptorBytes)));
       case TsExtractor.TS_STREAM_TYPE_SPLICE_INFO:
         return isSet(FLAG_IGNORE_SPLICE_INFO_STREAM)
             ? null
@@ -234,6 +240,28 @@ public final class DefaultTsPayloadReaderFactory implements TsPayloadReader.Fact
       default:
         return null;
     }
+  }
+
+  /** Only a single HEVC PID carrying both base layer and RPU can be decoded on its own. */
+  @Nullable
+  /* package */ static String parseDolbyVisionDescriptor(byte[] descriptors) {
+    ParsableByteArray data = new ParsableByteArray(descriptors);
+    while (data.bytesLeft() >= 2) {
+      int tag = data.readUnsignedByte();
+      int length = data.readUnsignedByte();
+      if (length > data.bytesLeft()) {
+        return null;
+      }
+      if (tag == DESCRIPTOR_TAG_DOLBY_VISION && length >= 4) {
+        int flags = descriptors[data.getPosition() + 3] & 0xFF;
+        if ((flags & 0x05) == 0x05) { // rpu_present_flag and bl_present_flag
+          @Nullable DolbyVisionConfig config = DolbyVisionConfig.parse(data);
+          return config != null && config.codecs.startsWith("dvhe.") ? config.codecs : null;
+        }
+      }
+      data.skipBytes(length);
+    }
+    return null;
   }
 
   /**

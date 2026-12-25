@@ -21,6 +21,7 @@ import androidx.annotation.Nullable;
 import androidx.media3.common.C;
 import androidx.media3.common.Format;
 import androidx.media3.common.MimeTypes;
+import androidx.media3.common.util.Util;
 import androidx.media3.extractor.Extractor;
 import androidx.media3.extractor.PositionHolder;
 import androidx.media3.extractor.text.SubtitleParser;
@@ -106,6 +107,54 @@ public final class MatroskaStaleDolbyVisionTest {
     assertThat(format.codecs).isEqualTo("dvhe.08.06");
   }
 
+  @Test
+  public void dolbyVision_missingBitsPerChannel_usesHevcSps() throws Exception {
+    Format format =
+        extractAll(buildHevcDvMkv(ISO_PRIMARIES_BT2020, ISO_TRANSFER_PQ, new byte[0], 0))
+            .trackOutputs.get(1).lastFormat;
+    assertThat(format.colorInfo.lumaBitdepth).isEqualTo(10);
+    assertThat(format.colorInfo.chromaBitdepth).isEqualTo(10);
+    assertThat(format.colorInfo.colorTransfer).isEqualTo(C.COLOR_TRANSFER_ST2084);
+  }
+
+  @Test
+  public void dolbyVision_explicitBitsPerChannel_takesPrecedenceOverSps() throws Exception {
+    Format format =
+        extractAll(buildHevcDvMkv(ISO_PRIMARIES_BT2020, ISO_TRANSFER_PQ, new byte[0], 12))
+            .trackOutputs.get(1).lastFormat;
+    assertThat(format.colorInfo.lumaBitdepth).isEqualTo(12);
+    assertThat(format.colorInfo.chromaBitdepth).isEqualTo(12);
+  }
+
+  @Test
+  public void blockAdditional_appendsMatchingRpuOnlyToItsOwnSample() throws Exception {
+    byte[] base = {0, 0, 0, 1, 0x26, 1, 0x11};
+    byte[] rpu = {0, 0, 0, 1, 0x7C, 1, 0x19, 8, 9};
+    byte[] cluster =
+        ebmlElement(
+            0x1F43B675,
+            concat(
+                ebmlUint(0xE7, 0),
+                blockWithAddition(2, rpu),
+                blockWithAddition(3, rpu),
+                blockWithAddition(2, new byte[] {0x19, 8, 9}),
+                blockWithAddition(2, new byte[] {0x7C, 1})));
+    FakeExtractorOutput output =
+        extractAll(buildHevcDvMkv(ISO_PRIMARIES_BT2020, ISO_TRANSFER_PQ, cluster));
+    output.trackOutputs.get(1).assertSampleCount(4);
+    assertThat(output.trackOutputs.get(1).getSampleData(0)).isEqualTo(concat(base, rpu));
+    assertThat(output.trackOutputs.get(1).getSampleData(1)).isEqualTo(base);
+    assertThat(output.trackOutputs.get(1).getSampleData(2)).isEqualTo(concat(base, rpu));
+    assertThat(output.trackOutputs.get(1).getSampleData(3)).isEqualTo(base);
+  }
+
+  private static byte[] blockWithAddition(int id, byte[] addition) {
+    byte[] block =
+        ebmlElement(0xA1, new byte[] {(byte) 0x81, 0, 0, 0, 0, 0, 0, 3, 0x26, 1, 0x11});
+    byte[] more = ebmlElement(0xA6, concat(ebmlUint(0xEE, id), ebmlElement(0xA5, addition)));
+    return ebmlElement(0xA0, concat(block, ebmlElement(0x75A1, more)));
+  }
+
   private static FakeExtractorOutput extractAll(byte[] data) throws Exception {
     MatroskaExtractor extractor =
         new MatroskaExtractor(
@@ -132,6 +181,19 @@ public final class MatroskaStaleDolbyVisionTest {
 
   private static byte[] buildHevcDvMkv(
       @Nullable Integer colorPrimaries, @Nullable Integer transferCharacteristics) {
+    return buildHevcDvMkv(colorPrimaries, transferCharacteristics, new byte[0]);
+  }
+
+  private static byte[] buildHevcDvMkv(
+      @Nullable Integer colorPrimaries, @Nullable Integer transferCharacteristics, byte[] cluster) {
+    return buildHevcDvMkv(colorPrimaries, transferCharacteristics, cluster, Format.NO_VALUE);
+  }
+
+  private static byte[] buildHevcDvMkv(
+      @Nullable Integer colorPrimaries,
+      @Nullable Integer transferCharacteristics,
+      byte[] cluster,
+      int bitsPerChannel) {
     byte[] ebmlHeader =
         ebmlElement(
             0x1A45DFA3,
@@ -145,6 +207,16 @@ public final class MatroskaStaleDolbyVisionTest {
     // Minimal valid HEVCDecoderConfigurationRecord (23 bytes, 4-byte NAL length, 0 arrays).
     byte[] hevcPrivate = new byte[23];
     hevcPrivate[21] = 0x03;
+    if (bitsPerChannel != Format.NO_VALUE) {
+      // One SPS array containing a Main10 SPS from an x265 UHD test pattern.
+      hevcPrivate[22] = 1;
+      hevcPrivate =
+          concat(
+              hevcPrivate,
+              Util.getBytesFromHexString(
+                  "210001002D420101022000000300900000030000030096A001E020021C4D96EA49"
+                      + "32B9A84880482000000300200000030301"));
+    }
 
     // Valid Dolby Vision profile 8, level 6 config ("dvhe.08.06").
     byte[] dvConfig = new byte[] {0x01, 0x00, (byte) (8 << 1), (byte) (6 << 3)};
@@ -152,14 +224,18 @@ public final class MatroskaStaleDolbyVisionTest {
         ebmlElement(
             0x41E4,
             concat(
+                ebmlElement(0x41ED, dvConfig),
                 ebmlUint(0x41E7, BLOCK_ADD_ID_TYPE_DVVC),
-                ebmlElement(0x41ED, dvConfig)));
+                ebmlUint(0x41F0, 2)));
 
     byte[] colour =
         colorPrimaries != null && transferCharacteristics != null
             ? ebmlElement(
                 0x55B0,
-                concat(ebmlUint(0x55BB, colorPrimaries), ebmlUint(0x55BA, transferCharacteristics)))
+                concat(
+                    ebmlUint(0x55BB, colorPrimaries),
+                    ebmlUint(0x55BA, transferCharacteristics),
+                    bitsPerChannel > 0 ? ebmlUint(0x55B2, bitsPerChannel) : new byte[0]))
             : new byte[0];
     byte[] video =
         ebmlElement(
@@ -178,10 +254,11 @@ public final class MatroskaStaleDolbyVisionTest {
                 ebmlString(0x86, "V_MPEGH/ISO/HEVC"),
                 ebmlElement(0x63A2, hevcPrivate),
                 video,
+                ebmlUint(0x55EE, 3),
                 blockAdditionMapping));
     byte[] tracks = ebmlElement(0x1654AE6B, trackEntry);
 
-    byte[] segment = ebmlElement(0x18538067, concat(info, tracks));
+    byte[] segment = ebmlElement(0x18538067, concat(info, tracks, cluster));
     return concat(ebmlHeader, segment);
   }
 

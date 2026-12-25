@@ -121,6 +121,7 @@ import org.mockito.junit.MockitoRule;
 import org.robolectric.Shadows;
 import org.robolectric.annotation.Config;
 import org.robolectric.shadows.ShadowDisplay;
+import org.robolectric.shadows.ShadowDisplayManager;
 import org.robolectric.shadows.ShadowLooper;
 import org.robolectric.shadows.ShadowMediaCodec;
 import org.robolectric.shadows.ShadowSystemClock;
@@ -228,6 +229,29 @@ public class MediaCodecVideoRendererTest {
   @After
   public void cleanUp() {
     surface.release();
+  }
+
+  @Test
+  public void supportsFormat_mapDv7Only_selectsHevcForProfile7() throws Exception {
+    List<String> requested = new java.util.ArrayList<>();
+    MediaCodecVideoRenderer renderer =
+        new MediaCodecVideoRenderer.Builder(ApplicationProvider.getApplicationContext())
+            .setMapDV7ToHevc(true)
+            .setMediaCodecSelector(
+                (mime, secure, tunneling) -> {
+                  requested.add(mime);
+                  return Collections.emptyList();
+                })
+            .build();
+    Format.Builder dv = new Format.Builder().setSampleMimeType(MimeTypes.VIDEO_DOLBY_VISION);
+    renderer.supportsFormat(dv.setCodecs("dvhe.07.06").build());
+    assertThat(requested).containsExactly(MimeTypes.VIDEO_H265);
+    requested.clear();
+    renderer.supportsFormat(dv.setCodecs("dvhe.05.06").build());
+    assertThat(requested).containsExactly(MimeTypes.VIDEO_DOLBY_VISION);
+    requested.clear();
+    renderer.supportsFormat(dv.setCodecs("dvhe.07.06").setCryptoType(C.CRYPTO_TYPE_FRAMEWORK).build());
+    assertThat(requested).doesNotContain(MimeTypes.VIDEO_H265);
   }
 
   @Test
@@ -3249,6 +3273,26 @@ public class MediaCodecVideoRendererTest {
         .isEqualTo(C.FORMAT_HANDLED);
     assertThat(RendererCapabilities.getFormatSupport(capabilitiesNoFallbackPossible))
         .isEqualTo(C.FORMAT_UNSUPPORTED_SUBTYPE);
+  }
+
+  @Test
+  @Config(sdk = 33)
+  public void dolbyVisionSupport_usesOutputDisplayInsteadOfDefaultDisplay() {
+    Context app = ApplicationProvider.getApplicationContext();
+    int id = ShadowDisplayManager.addDisplay("w1920dp-h1080dp");
+    try {
+      Display display = app.getSystemService(DisplayManager.class).getDisplay(id);
+      Shadows.shadowOf(display)
+          .setDisplayHdrCapabilities(
+              id, 100f, 100f, 0f, new int[] {Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION});
+      assertThat(MediaCodecVideoRenderer.doesDisplaySupportDolbyVision(app)).isFalse();
+      assertThat(
+              MediaCodecVideoRenderer.doesDisplaySupportDolbyVision(
+                  app.createDisplayContext(display)))
+          .isTrue();
+    } finally {
+      ShadowDisplayManager.removeDisplay(id);
+    }
   }
 
   @Test

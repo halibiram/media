@@ -226,6 +226,7 @@ public class MatroskaExtractor implements Extractor {
   private static final int ID_DEFAULT_DURATION = 0x23E383;
   private static final int ID_MAX_BLOCK_ADDITION_ID = 0x55EE;
   private static final int ID_BLOCK_ADDITION_MAPPING = 0x41E4;
+  private static final int ID_BLOCK_ADD_ID_VALUE = 0x41F0;
   private static final int ID_BLOCK_ADD_ID_TYPE = 0x41E7;
   private static final int ID_BLOCK_ADD_ID_EXTRA_DATA = 0x41ED;
   private static final int ID_NAME = 0x536E;
@@ -981,6 +982,7 @@ public class MatroskaExtractor implements Extractor {
       case ID_FLAG_FORCED:
       case ID_DEFAULT_DURATION:
       case ID_MAX_BLOCK_ADDITION_ID:
+      case ID_BLOCK_ADD_ID_VALUE:
       case ID_BLOCK_ADD_ID_TYPE:
       case ID_CODEC_DELAY:
       case ID_SEEK_PRE_ROLL:
@@ -1112,6 +1114,14 @@ public class MatroskaExtractor implements Extractor {
           }
         }
         break;
+      case ID_BLOCK_MORE:
+        blockAdditionalId = 1;
+        break;
+      case ID_BLOCK_ADDITION_MAPPING:
+        getCurrentTrack(id).blockAddIdValue = 1;
+        getCurrentTrack(id).blockAddIdType = 0;
+        getCurrentTrack(id).blockAddIdExtraData = null;
+        break;
       case ID_BLOCK_GROUP:
         blockHasReferenceBlock = false;
         blockGroupDiscardPaddingNs = 0L;
@@ -1186,6 +1196,16 @@ public class MatroskaExtractor implements Extractor {
         }
         this.cueTimesUs = null;
         this.cueClusterPositions = null;
+        break;
+      case ID_BLOCK_ADDITION_MAPPING:
+        // The mapping children may arrive in any order. Keep the DV mapping across other entries.
+        Track mapping = getCurrentTrack(id);
+        if (mapping.blockAddIdType == BLOCK_ADD_ID_TYPE_DVVC
+            || mapping.blockAddIdType == BLOCK_ADD_ID_TYPE_DVCC) {
+          mapping.dolbyVisionConfigBytes = mapping.blockAddIdExtraData;
+          mapping.dolbyVisionBlockAddId = mapping.blockAddIdValue;
+        }
+        mapping.blockAddIdExtraData = null;
         break;
       case ID_BLOCK_GROUP:
         if (blockState != BLOCK_STATE_DATA) {
@@ -1388,6 +1408,9 @@ public class MatroskaExtractor implements Extractor {
         break;
       case ID_MAX_BLOCK_ADDITION_ID:
         getCurrentTrack(id).maxBlockAdditionId = (int) value;
+        break;
+      case ID_BLOCK_ADD_ID_VALUE:
+        getCurrentTrack(id).blockAddIdValue = (int) value;
         break;
       case ID_BLOCK_ADD_ID_TYPE:
         getCurrentTrack(id).blockAddIdType = (int) value;
@@ -1842,10 +1865,10 @@ public class MatroskaExtractor implements Extractor {
 
   protected void handleBlockAddIDExtraData(Track track, ExtractorInput input, int contentSize)
       throws IOException {
-    if (track.blockAddIdType == BLOCK_ADD_ID_TYPE_DVVC
-        || track.blockAddIdType == BLOCK_ADD_ID_TYPE_DVCC) {
-      track.dolbyVisionConfigBytes = new byte[contentSize];
-      input.readFully(track.dolbyVisionConfigBytes, 0, contentSize);
+    // A DV configuration record is small. Bound unknown mappings, including those before the type.
+    if (contentSize >= 4 && contentSize <= 256) {
+      track.blockAddIdExtraData = new byte[contentSize];
+      input.readFully(track.blockAddIdExtraData, 0, contentSize);
     } else {
       // Unhandled BlockAddIDExtraData.
       input.skipFully(contentSize);
@@ -1859,10 +1882,57 @@ public class MatroskaExtractor implements Extractor {
         && CODEC_ID_VP9.equals(track.codecId)) {
       supplementalData.reset(contentSize);
       input.readFully(supplementalData.getData(), 0, contentSize);
+    } else if (track.isClearDolbyVisionHevc()
+        && blockAdditionalId == track.dolbyVisionBlockAddId
+        && blockSampleCount == 1
+        && contentSize > 0
+        && contentSize <= 64 * 1024) {
+      // BlockAdditional follows Block, but precedes sampleMetadata. Append the RPU to this
+      // access unit now, never to the next frame. Do not interpret other mappings as NALs.
+      supplementalData.reset(contentSize);
+      input.readFully(supplementalData.getData(), 0, contentSize);
+      int offset = dolbyVisionRpuOffset(supplementalData.getData(), contentSize);
+      if (offset >= 0) {
+        track.assertOutputInitialized();
+        nalStartCode.setPosition(0);
+        track.output.sampleData(nalStartCode, 4);
+        if ((supplementalData.getData()[offset] & 0xFF) == 0x19) {
+          // Raw RPU, without an UNSPEC62 NAL header.
+          scratch.reset(2);
+          scratch.getData()[0] = 0x7C;
+          scratch.getData()[1] = 1;
+          track.output.sampleData(scratch, 2);
+          blockSampleSizes[0] += 2;
+        }
+        supplementalData.setPosition(offset);
+        track.output.sampleData(supplementalData, contentSize - offset);
+        blockSampleSizes[0] += 4 + contentSize - offset;
+      }
+      supplementalData.reset(0);
     } else {
       // Unhandled block additional data.
       input.skipFully(contentSize);
     }
+  }
+
+  /* package */ static int dolbyVisionRpuOffset(byte[] data, int length) {
+    int offset = 0;
+    if (length >= 3 && data[0] == 0 && data[1] == 0) {
+      if (data[2] == 1) {
+        offset = 3;
+      } else if (length >= 4 && data[2] == 0 && data[3] == 1) {
+        offset = 4;
+      }
+    }
+    if (length - offset < 3) {
+      return C.INDEX_UNSET;
+    }
+    return data[offset] == 0x19
+            || ((data[offset] & 0xFE) == 0x7C
+                && (data[offset + 1] & 7) != 0
+                && data[offset + 2] == 0x19)
+        ? offset
+        : C.INDEX_UNSET;
   }
 
   @EnsuresNonNull("currentTrack")
@@ -2899,6 +2969,9 @@ public class MatroskaExtractor implements Extractor {
     public int defaultSampleDurationNs;
     public int maxBlockAdditionId;
     private int blockAddIdType;
+    private int blockAddIdValue;
+    @Nullable private byte[] blockAddIdExtraData;
+    private int dolbyVisionBlockAddId = C.INDEX_UNSET;
     public boolean hasContentEncryption;
     public int contentCompressionAlgorithm = CONTENT_COMPRESSION_NONE;
     public byte @MonotonicNonNull [] sampleStrippedBytes;
@@ -2969,6 +3042,7 @@ public class MatroskaExtractor implements Extractor {
       @C.PcmEncoding int pcmEncoding = Format.NO_VALUE;
       @Nullable List<byte[]> initializationData = null;
       @Nullable String codecs = null;
+      @Nullable HevcConfig hevcConfig = null;
       switch (codecId) {
         case CODEC_ID_VP8:
           mimeType = MimeTypes.VIDEO_VP8;
@@ -3001,7 +3075,7 @@ public class MatroskaExtractor implements Extractor {
         case CODEC_ID_H265:
           mimeType = MimeTypes.VIDEO_H265;
           isHevc = true;
-          HevcConfig hevcConfig = HevcConfig.parse(new ParsableByteArray(getCodecPrivate(codecId)));
+          hevcConfig = HevcConfig.parse(new ParsableByteArray(getCodecPrivate(codecId)));
           initializationData = hevcConfig.initializationData;
           nalUnitLengthFieldLength = hevcConfig.nalUnitLengthFieldLength;
           codecs = hevcConfig.codecs;
@@ -3214,8 +3288,18 @@ public class MatroskaExtractor implements Extractor {
         if (displayWidth != Format.NO_VALUE && displayHeight != Format.NO_VALUE) {
           pixelWidthHeightRatio = ((float) (height * displayWidth)) / (width * displayHeight);
         }
+        // A Dolby Vision codec string replaces the HEVC profile, so retain the SPS bit
+        // depths for base-layer playback when Matroska omits BitsPerChannel.
+        int lumaBitdepth = bitsPerChannel;
+        int chromaBitdepth = bitsPerChannel;
+        if (bitsPerChannel <= 0
+            && hevcConfig != null
+            && MimeTypes.VIDEO_DOLBY_VISION.equals(mimeType)) {
+          lumaBitdepth = hevcConfig.bitdepthLuma;
+          chromaBitdepth = hevcConfig.bitdepthChroma;
+        }
         @Nullable ColorInfo colorInfo = null;
-        if (hasColorInfo) {
+        if (hasColorInfo || lumaBitdepth > 0 || chromaBitdepth > 0) {
           @Nullable byte[] hdrStaticInfo = getHdrStaticInfo();
           colorInfo =
               new ColorInfo.Builder()
@@ -3223,8 +3307,8 @@ public class MatroskaExtractor implements Extractor {
                   .setColorRange(colorRange)
                   .setColorTransfer(colorTransfer)
                   .setHdrStaticInfo(hdrStaticInfo)
-                  .setLumaBitdepth(bitsPerChannel)
-                  .setChromaBitdepth(bitsPerChannel)
+                  .setLumaBitdepth(lumaBitdepth)
+                  .setChromaBitdepth(chromaBitdepth)
                   .build();
         }
         int rotationDegrees = Format.NO_VALUE;
@@ -3319,7 +3403,15 @@ public class MatroskaExtractor implements Extractor {
         // size will be 0.
         return isBlockGroup;
       }
-      return maxBlockAdditionId > 0;
+      return maxBlockAdditionId > 0 && !isClearDolbyVisionHevc();
+    }
+
+    private boolean isClearDolbyVisionHevc() {
+      return isHevc
+          && !hasContentEncryption
+          && dolbyVisionConfigBytes != null
+          && format != null
+          && MimeTypes.VIDEO_DOLBY_VISION.equals(format.sampleMimeType);
     }
 
     /** Returns the HDR Static Info as defined in CTA-861.3. */

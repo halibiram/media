@@ -87,6 +87,7 @@ import androidx.media3.exoplayer.source.MediaSource;
 import androidx.media3.exoplayer.video.VideoRendererEventListener.EventDispatcher;
 import com.google.common.collect.ImmutableList;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
+import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.PriorityQueue;
@@ -170,6 +171,7 @@ public class MediaCodecVideoRenderer extends MediaCodecRenderer
   private static boolean deviceNeedsSetOutputSurfaceWorkaround;
 
   private final Context context;
+  private final WeakReference<Context> displayContext;
   private final boolean ownsVideoSink;
   private final EventDispatcher eventDispatcher;
   private final int maxDroppedFramesToNotify;
@@ -188,6 +190,8 @@ public class MediaCodecVideoRenderer extends MediaCodecRenderer
   private final PriorityQueue<Long> droppedDecoderInputBufferTimestamps;
   private final boolean enableMediaCodecBufferDecodeOnlyFlag;
   private final boolean mapDV7ToHevc;
+  @Nullable private final VideoSampleProcessor videoSampleProcessor;
+  @Nullable private Format sampleSourceFormat;
 
   private @MonotonicNonNull CodecMaxValues codecMaxValues;
   private boolean codecNeedsSetOutputSurfaceWorkaround;
@@ -229,6 +233,7 @@ public class MediaCodecVideoRenderer extends MediaCodecRenderer
   public static final class Builder {
     private final Context context;
     private boolean mapDV7ToHevc;
+    @Nullable private VideoSampleProcessor.Factory videoSampleProcessorFactory;
     private boolean buildCalled;
     private MediaCodecSelector mediaCodecSelector;
     private MediaCodecAdapter.Factory codecAdapterFactory;
@@ -402,6 +407,19 @@ public class MediaCodecVideoRenderer extends MediaCodecRenderer
       return this;
     }
 
+    @CanIgnoreReturnValue
+    public Builder setMapDV7ToHevc(boolean mapDV7ToHevc) {
+      this.mapDV7ToHevc = mapDV7ToHevc;
+      return this;
+    }
+
+    /** Sets the optional processor for clear video samples. */
+    @CanIgnoreReturnValue
+    public Builder setVideoSampleProcessorFactory(@Nullable VideoSampleProcessor.Factory factory) {
+      videoSampleProcessorFactory = factory;
+      return this;
+    }
+
     /**
      * Builds the {@link MediaCodecVideoRenderer}. Must only be called once per Builder instance.
      *
@@ -409,13 +427,6 @@ public class MediaCodecVideoRenderer extends MediaCodecRenderer
      * {@link #setEventListener event listener} are neither both {@code null} nor both non-{@code
      * null}.
      */
-    
-    @CanIgnoreReturnValue
-    public Builder setMapDV7ToHevc(boolean mapDV7ToHevc) {
-      this.mapDV7ToHevc = mapDV7ToHevc;
-      return this;
-    }
-
     public MediaCodecVideoRenderer build() {
       checkState(!buildCalled);
       checkState(
@@ -577,6 +588,8 @@ public class MediaCodecVideoRenderer extends MediaCodecRenderer
         builder.enableDecoderFallback,
         builder.assumedMinimumCodecOperatingRate);
     this.context = builder.context.getApplicationContext();
+    // An activity can move to another display. Do not retain it for the renderer lifetime.
+    displayContext = new WeakReference<>(builder.context);
     this.maxDroppedFramesToNotify = builder.maxDroppedFramesToNotify;
     this.videoSink = builder.videoSink;
     eventDispatcher = new EventDispatcher(builder.eventHandler, builder.eventListener);
@@ -610,6 +623,10 @@ public class MediaCodecVideoRenderer extends MediaCodecRenderer
     }
     enableMediaCodecBufferDecodeOnlyFlag = builder.enableMediaCodecBufferDecodeOnlyFlag;
     mapDV7ToHevc = builder.mapDV7ToHevc;
+    videoSampleProcessor =
+        builder.videoSampleProcessorFactory == null
+            ? null
+            : builder.videoSampleProcessorFactory.create();
     scrubbingModeParameters = null;
   }
 
@@ -662,17 +679,37 @@ public class MediaCodecVideoRenderer extends MediaCodecRenderer
   public static @Capabilities int supportsFormat(
       Context context, MediaCodecSelector mediaCodecSelector, Format format)
       throws DecoderQueryException {
-    return supportsFormatInternal(context, mediaCodecSelector, format, false);
+    return supportsFormatInternal(context, mediaCodecSelector, format);
   }
 
   @Override
   protected @Capabilities int supportsFormat(MediaCodecSelector mediaCodecSelector, Format format)
       throws DecoderQueryException {
-    return supportsFormatInternal(context, mediaCodecSelector, format, this.mapDV7ToHevc);
+    return supportsFormatInternal(getDisplayContext(), mediaCodecSelector, getDecoderFormat(format));
+  }
+
+  private Context getDisplayContext() {
+    @Nullable Context current = displayContext.get();
+    return current != null ? current : context;
+  }
+
+  private Format getDecoderFormat(Format source) {
+    if (source.cryptoType != C.CRYPTO_TYPE_NONE || source.drmInitData != null) {
+      return source;
+    }
+    Format format =
+        videoSampleProcessor == null ? source : videoSampleProcessor.getDecoderFormat(source);
+    if (mapDV7ToHevc && MimeTypes.VIDEO_DOLBY_VISION.equals(format.sampleMimeType)) {
+      @Nullable Pair<Integer, Integer> profile = MediaCodecUtil.getCodecProfileAndLevel(format);
+      if (profile != null && profile.first == CodecProfileLevel.DolbyVisionProfileDvheDtb) {
+        return format.buildUpon().setSampleMimeType(MimeTypes.VIDEO_H265).setCodecs(null).build();
+      }
+    }
+    return format;
   }
 
   private static @Capabilities int supportsFormatInternal(
-      Context context, MediaCodecSelector mediaCodecSelector, Format format, boolean mapDV7ToHevc)
+      Context context, MediaCodecSelector mediaCodecSelector, Format format)
       throws DecoderQueryException {
     String mimeType = format.sampleMimeType;
     if (!MimeTypes.isVideo(mimeType)) {
@@ -687,7 +724,7 @@ public class MediaCodecVideoRenderer extends MediaCodecRenderer
             mediaCodecSelector,
             format,
             requiresSecureDecryption,
-            /* requiresTunnelingDecoder= */ false, mapDV7ToHevc);
+            /* requiresTunnelingDecoder= */ false);
     if (requiresSecureDecryption && decoderInfos.isEmpty()) {
       // No secure decoders are available. Fall back to non-secure decoders.
       decoderInfos =
@@ -696,7 +733,7 @@ public class MediaCodecVideoRenderer extends MediaCodecRenderer
               mediaCodecSelector,
               format,
               /* requiresSecureDecoder= */ false,
-              /* requiresTunnelingDecoder= */ false, mapDV7ToHevc);
+              /* requiresTunnelingDecoder= */ false);
     }
     if (decoderInfos.isEmpty()) {
       return RendererCapabilities.create(C.FORMAT_UNSUPPORTED_SUBTYPE);
@@ -736,9 +773,9 @@ public class MediaCodecVideoRenderer extends MediaCodecRenderer
     @DecoderSupport
     int decoderSupport = isPreferredDecoder ? DECODER_SUPPORT_PRIMARY : DECODER_SUPPORT_FALLBACK;
 
-    if (SDK_INT >= 26
+    if (SDK_INT >= 24
         && MimeTypes.VIDEO_DOLBY_VISION.equals(format.sampleMimeType)
-        && !Api26.doesDisplaySupportDolbyVision(context)) {
+        && !doesDisplaySupportDolbyVision(context)) {
       decoderSupport = DECODER_SUPPORT_FALLBACK_MIMETYPE;
     }
 
@@ -750,7 +787,7 @@ public class MediaCodecVideoRenderer extends MediaCodecRenderer
               mediaCodecSelector,
               format,
               requiresSecureDecryption,
-              /* requiresTunnelingDecoder= */ true, mapDV7ToHevc);
+              /* requiresTunnelingDecoder= */ true);
       if (!tunnelingDecoderInfos.isEmpty()) {
         MediaCodecInfo tunnelingDecoderInfo =
             MediaCodecUtil.getDecoderInfosSortedByFormatSupport(tunnelingDecoderInfos, format)
@@ -775,7 +812,8 @@ public class MediaCodecVideoRenderer extends MediaCodecRenderer
       MediaCodecSelector mediaCodecSelector, Format format, boolean requiresSecureDecoder)
       throws DecoderQueryException {
     return MediaCodecUtil.getDecoderInfosSortedByFormatSupport(
-        getDecoderInfos(context, mediaCodecSelector, format, requiresSecureDecoder, tunneling, mapDV7ToHevc),
+        getDecoderInfos(
+            getDisplayContext(), mediaCodecSelector, format, requiresSecureDecoder, tunneling),
         format);
   }
 
@@ -802,15 +840,14 @@ public class MediaCodecVideoRenderer extends MediaCodecRenderer
       MediaCodecSelector mediaCodecSelector,
       Format format,
       boolean requiresSecureDecoder,
-      boolean requiresTunnelingDecoder,
-      boolean mapDV7ToHevc)
+      boolean requiresTunnelingDecoder)
       throws DecoderQueryException {
     if (format.sampleMimeType == null) {
       return ImmutableList.of();
     }
-    if (SDK_INT >= 26
+    if (SDK_INT >= 24
         && MimeTypes.VIDEO_DOLBY_VISION.equals(format.sampleMimeType)
-        && !Api26.doesDisplaySupportDolbyVision(context)) {
+        && !doesDisplaySupportDolbyVision(context)) {
       List<MediaCodecInfo> alternativeDecoderInfos =
           MediaCodecUtil.getAlternativeDecoderInfos(
               mediaCodecSelector, format, requiresSecureDecoder, requiresTunnelingDecoder);
@@ -822,25 +859,40 @@ public class MediaCodecVideoRenderer extends MediaCodecRenderer
         mediaCodecSelector, format, requiresSecureDecoder, requiresTunnelingDecoder);
   }
 
-  @RequiresApi(26)
-  private static final class Api26 {
-    public static boolean doesDisplaySupportDolbyVision(Context context) {
-      boolean supportsDolbyVision = false;
-      DisplayManager displayManager =
-          (DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE);
-      Display display =
-          (displayManager != null) ? displayManager.getDisplay(DEFAULT_DISPLAY) : null;
-      if (display != null && display.isHdr()) {
-        int[] supportedHdrTypes = display.getHdrCapabilities().getSupportedHdrTypes();
-        for (int hdrType : supportedHdrTypes) {
-          if (hdrType == Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION) {
-            supportsDolbyVision = true;
-            break;
-          }
-        }
+  @RequiresApi(24)
+  /* package */ static boolean doesDisplaySupportDolbyVision(Context context) {
+    @Nullable Display display = null;
+    if (SDK_INT >= 30 && context != context.getApplicationContext()) {
+      try {
+        display = context.getDisplay();
+      } catch (UnsupportedOperationException ignored) {
+        // A non-visual context may have no associated display.
       }
-      return supportsDolbyVision;
     }
+    if (display == null) {
+      @Nullable DisplayManager manager =
+          (DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE);
+      display = manager != null ? manager.getDisplay(DEFAULT_DISPLAY) : null;
+    }
+    if (display == null || !display.isValid()) {
+      return false;
+    }
+    int[] types;
+    if (SDK_INT >= 34) {
+      types = display.getMode().getSupportedHdrTypes();
+    } else {
+      @Nullable Display.HdrCapabilities capabilities = display.getHdrCapabilities();
+      if (capabilities == null) {
+        return false;
+      }
+      types = capabilities.getSupportedHdrTypes();
+    }
+    for (int type : types) {
+      if (type == Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION) {
+        return true;
+      }
+    }
+    return false;
   }
 
   @Override
@@ -1538,6 +1590,16 @@ public class MediaCodecVideoRenderer extends MediaCodecRenderer
   @Nullable
   protected DecoderReuseEvaluation onInputFormatChanged(FormatHolder formatHolder)
       throws ExoPlaybackException {
+    Format source = checkNotNull(formatHolder.format);
+    sampleSourceFormat =
+        formatHolder.drmSession == null
+                && source.cryptoType == C.CRYPTO_TYPE_NONE
+                && source.drmInitData == null
+            ? source
+            : null;
+    if (sampleSourceFormat != null) {
+      formatHolder.format = getDecoderFormat(source);
+    }
     @Nullable DecoderReuseEvaluation evaluation = super.onInputFormatChanged(formatHolder);
     eventDispatcher.inputFormatChanged(checkNotNull(formatHolder.format), evaluation);
     if (videoFrameReleaseEarlyTimeForecaster != null) {
@@ -1560,6 +1622,21 @@ public class MediaCodecVideoRenderer extends MediaCodecRenderer
   @CallSuper
   @Override
   protected void onQueueInputBuffer(DecoderInputBuffer buffer) throws ExoPlaybackException {
+    if (videoSampleProcessor != null
+        && sampleSourceFormat != null
+        && !buffer.isEncrypted()
+        && buffer.data != null) {
+      ByteBuffer data = buffer.data;
+      int size = videoSampleProcessor.process(sampleSourceFormat, data);
+      if (size < 0 || size > data.capacity()) {
+        throw createRendererException(
+            new IllegalStateException("Unable to transform video access unit"),
+            sampleSourceFormat,
+            PlaybackException.ERROR_CODE_DECODING_FAILED);
+      }
+      data.position(0);
+      data.limit(size);
+    }
     if (av1SampleDependencyParser != null
         && checkNotNull(getCodecInfo()).mimeType.equals(MimeTypes.VIDEO_AV1)
         && buffer.data != null) {
@@ -2443,6 +2520,7 @@ public class MediaCodecVideoRenderer extends MediaCodecRenderer
     }
     boolean haveUnknownDimensions = false;
     for (Format streamFormat : streamFormats) {
+      streamFormat = getDecoderFormat(streamFormat);
       if (format.colorInfo != null && streamFormat.colorInfo == null) {
         // streamFormat likely has incomplete color information. Copy the complete color information
         // from format to avoid codec re-use being ruled out for only this reason.

@@ -42,6 +42,7 @@ public final class H265Reader implements ElementaryStreamReader {
 
   private final SeiReader seiReader;
   private final String containerMimeType;
+  @Nullable private final String dolbyVisionCodecs;
 
   private @MonotonicNonNull String formatId;
   private @MonotonicNonNull TrackOutput output;
@@ -70,6 +71,12 @@ public final class H265Reader implements ElementaryStreamReader {
    * @param containerMimeType The MIME type of the container holding the stream.
    */
   public H265Reader(SeiReader seiReader, String containerMimeType) {
+    this(seiReader, containerMimeType, /* dolbyVisionCodecs= */ null);
+  }
+
+  /* package */ H265Reader(
+      SeiReader seiReader, String containerMimeType, @Nullable String dolbyVisionCodecs) {
+    this.dolbyVisionCodecs = dolbyVisionCodecs;
     this.seiReader = seiReader;
     this.containerMimeType = containerMimeType;
     prefixFlags = new boolean[3];
@@ -103,7 +110,7 @@ public final class H265Reader implements ElementaryStreamReader {
     idGenerator.generateNewId();
     formatId = idGenerator.getFormatId();
     output = extractorOutput.track(idGenerator.getTrackId(), C.TRACK_TYPE_VIDEO);
-    sampleReader = new SampleReader(output);
+    sampleReader = new SampleReader(output, dolbyVisionCodecs != null);
     seiReader.createTracks(extractorOutput, idGenerator);
   }
 
@@ -217,6 +224,13 @@ public final class H265Reader implements ElementaryStreamReader {
       pps.endNalUnit(discardPadding);
       if (vps.isCompleted() && sps.isCompleted() && pps.isCompleted()) {
         Format format = parseMediaFormat(formatId, vps, sps, pps, containerMimeType);
+        if (dolbyVisionCodecs != null) {
+          format =
+              format.buildUpon()
+                  .setSampleMimeType(MimeTypes.VIDEO_DOLBY_VISION)
+                  .setCodecs(dolbyVisionCodecs)
+                  .build();
+        }
         output.format(format);
         checkState(format.maxNumReorderSamples != Format.NO_VALUE);
         seiReader.setReorderingQueueSize(format.maxNumReorderSamples);
@@ -308,6 +322,7 @@ public final class H265Reader implements ElementaryStreamReader {
     private static final int FIRST_SLICE_FLAG_OFFSET = 2;
 
     private final TrackOutput output;
+    private final boolean dolbyVision;
 
     // Per NAL unit state. A sample consists of one or more NAL units.
     private long nalUnitPosition;
@@ -325,7 +340,8 @@ public final class H265Reader implements ElementaryStreamReader {
     private long sampleTimeUs;
     private boolean sampleIsKeyframe;
 
-    public SampleReader(TrackOutput output) {
+    public SampleReader(TrackOutput output, boolean dolbyVision) {
+      this.dolbyVision = dolbyVision;
       this.output = output;
     }
 
@@ -345,7 +361,10 @@ public final class H265Reader implements ElementaryStreamReader {
       nalUnitBytesRead = 0;
       nalUnitPosition = position;
 
-      if (!isVclBodyNalUnit(nalUnitType)) {
+      // Dolby Vision RPU and enhancement NALs trail the picture. Include them in this
+      // access unit instead of ending the sample immediately before its metadata.
+      boolean dvSuffix = dolbyVision && (nalUnitType == 62 || nalUnitType == 63);
+      if (!isVclBodyNalUnit(nalUnitType) && !dvSuffix) {
         if (readingSample && !readingPrefix) {
           if (hasOutputFormat) {
             outputSample(offset);

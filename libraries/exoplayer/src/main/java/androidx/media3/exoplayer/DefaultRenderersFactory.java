@@ -46,6 +46,7 @@ import androidx.media3.exoplayer.text.TextOutput;
 import androidx.media3.exoplayer.text.TextRenderer;
 import androidx.media3.exoplayer.trackselection.TrackSelector;
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer;
+import androidx.media3.exoplayer.video.VideoSampleProcessor;
 import androidx.media3.exoplayer.video.VideoRendererEventListener;
 import androidx.media3.exoplayer.video.spherical.CameraMotionRenderer;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
@@ -115,6 +116,7 @@ public class DefaultRenderersFactory implements RenderersFactory {
   private boolean enableMediaCodecVideoRendererPrewarming;
   private boolean parseAv1SampleDependencies;
   private boolean mapDV7ToHevc;
+  @Nullable private VideoSampleProcessor.Factory videoSampleProcessorFactory;
   private long lateThresholdToDropDecoderInputUs;
   private boolean enableMediaCodecBufferDecodeOnlyFlag;
 
@@ -144,6 +146,14 @@ public class DefaultRenderersFactory implements RenderersFactory {
   public final DefaultRenderersFactory setExtensionRendererMode(
       @ExtensionRendererMode int extensionRendererMode) {
     this.extensionRendererMode = extensionRendererMode;
+    return this;
+  }
+
+  /** Sets the optional processor for clear samples queued to MediaCodec video renderers. */
+  @CanIgnoreReturnValue
+  public final DefaultRenderersFactory setVideoSampleProcessorFactory(
+      @Nullable VideoSampleProcessor.Factory factory) {
+    videoSampleProcessorFactory = factory;
     return this;
   }
 
@@ -449,6 +459,7 @@ public class DefaultRenderersFactory implements RenderersFactory {
             .setMaxDroppedFramesToNotify(MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY)
             .experimentalSetParseAv1SampleDependencies(parseAv1SampleDependencies)
             .experimentalSetLateThresholdToDropDecoderInputUs(lateThresholdToDropDecoderInputUs)
+            .setVideoSampleProcessorFactory(videoSampleProcessorFactory)
             .setMapDV7ToHevc(mapDV7ToHevc);
     if (SDK_INT >= 34) {
       videoRendererBuilder =
@@ -908,6 +919,7 @@ public class DefaultRenderersFactory implements RenderersFactory {
               .setMaxDroppedFramesToNotify(MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY)
               .experimentalSetParseAv1SampleDependencies(parseAv1SampleDependencies)
               .experimentalSetLateThresholdToDropDecoderInputUs(lateThresholdToDropDecoderInputUs)
+            .setVideoSampleProcessorFactory(videoSampleProcessorFactory)
             .setMapDV7ToHevc(mapDV7ToHevc);
       if (SDK_INT >= 34) {
         builder =
