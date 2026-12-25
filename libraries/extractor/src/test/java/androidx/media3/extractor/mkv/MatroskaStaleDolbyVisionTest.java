@@ -118,6 +118,23 @@ public final class MatroskaStaleDolbyVisionTest {
   }
 
   @Test
+  public void dolbyVision_missingColour_readsPqFromBaseLayer() throws Exception {
+    Format format =
+        extractAll(buildHevcDvMkv(null, null, new byte[0], 0)).trackOutputs.get(1).lastFormat;
+    assertThat(format.colorInfo.colorTransfer).isEqualTo(C.COLOR_TRANSFER_ST2084);
+    assertThat(format.colorInfo.colorSpace).isEqualTo(C.COLOR_SPACE_BT2020);
+    assertThat(format.colorInfo.colorRange).isEqualTo(C.COLOR_RANGE_LIMITED);
+  }
+
+  @Test
+  public void dolbyVision_explicitHlgTakesPrecedenceOverPqSps() throws Exception {
+    Format format =
+        extractAll(buildHevcDvMkv(ISO_PRIMARIES_BT2020, /* transferCharacteristics= */ 18, new byte[0], 10))
+            .trackOutputs.get(1).lastFormat;
+    assertThat(format.colorInfo.colorTransfer).isEqualTo(C.COLOR_TRANSFER_HLG);
+  }
+
+  @Test
   public void dolbyVision_explicitBitsPerChannel_takesPrecedenceOverSps() throws Exception {
     Format format =
         extractAll(buildHevcDvMkv(ISO_PRIMARIES_BT2020, ISO_TRANSFER_PQ, new byte[0], 12))

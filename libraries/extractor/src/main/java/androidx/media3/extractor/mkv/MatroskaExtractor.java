@@ -3288,15 +3288,24 @@ public class MatroskaExtractor implements Extractor {
         if (displayWidth != Format.NO_VALUE && displayHeight != Format.NO_VALUE) {
           pixelWidthHeightRatio = ((float) (height * displayWidth)) / (width * displayHeight);
         }
-        // A Dolby Vision codec string replaces the HEVC profile, so retain the SPS bit
-        // depths for base-layer playback when Matroska omits BitsPerChannel.
+        // Remuxes may omit part or all of Colour. Keep explicit Matroska values and use
+        // the HEVC base layer to distinguish PQ, HLG and SDR under a Dolby Vision codec.
         int lumaBitdepth = bitsPerChannel;
         int chromaBitdepth = bitsPerChannel;
-        if (bitsPerChannel <= 0
-            && hevcConfig != null
-            && MimeTypes.VIDEO_DOLBY_VISION.equals(mimeType)) {
-          lumaBitdepth = hevcConfig.bitdepthLuma;
-          chromaBitdepth = hevcConfig.bitdepthChroma;
+        if (hevcConfig != null && MimeTypes.VIDEO_DOLBY_VISION.equals(mimeType)) {
+          if (bitsPerChannel <= 0) {
+            lumaBitdepth = hevcConfig.bitdepthLuma;
+            chromaBitdepth = hevcConfig.bitdepthChroma;
+          }
+          if (colorTransfer == Format.NO_VALUE) {
+            colorTransfer = hevcConfig.colorTransfer;
+          }
+          if (colorSpace == Format.NO_VALUE) {
+            colorSpace = hevcConfig.colorSpace;
+          }
+          if (colorRange == Format.NO_VALUE) {
+            colorRange = hevcConfig.colorRange;
+          }
         }
         @Nullable ColorInfo colorInfo = null;
         if (hasColorInfo || lumaBitdepth > 0 || chromaBitdepth > 0) {
